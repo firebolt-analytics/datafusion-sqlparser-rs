@@ -2180,19 +2180,29 @@ impl<'a> Tokenizer<'a> {
         prefix: &str,
         default: Option<Token>,
     ) -> Result<Option<Token>, TokenizerError> {
-        let mut custom = None;
-        while let Some(&ch) = chars.peek() {
-            if !self.dialect.is_custom_operator_part(ch) {
-                break;
-            }
-
-            custom.get_or_insert_with(|| prefix.to_string()).push(ch);
+        let mut op = prefix.to_string();
+        let mut lookahead = chars.peekable.clone();
+        while let Some(ch) = lookahead.next_if(|&ch| self.dialect.is_custom_operator_part(ch)) {
+            op.push(ch);
+        }
+        // As in PostgreSQL, an embedded `--` or `/*` starts a comment, and a multi-character
+        // operator cannot end in `+` or `-` unless it contains a character that no SQL standard
+        // operator uses, so `=-` is `=` followed by `-`.
+        // <https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-SYNTAX-OPERATORS>
+        if let Some(pos) = [op.find("--"), op.find("/*")].into_iter().flatten().min() {
+            op.truncate(pos.max(prefix.len()));
+        }
+        if !op.contains(['~', '!', '@', '#', '%', '^', '&', '|', '`', '?']) {
+            let len = op.trim_end_matches(['+', '-']).len();
+            op.truncate(len.max(prefix.len()));
+        }
+        for _ in prefix.len()..op.len() {
             chars.next();
         }
-        match (custom, default) {
-            (Some(custom), _) => Ok(Token::CustomBinaryOperator(custom).into()),
-            (None, Some(tok)) => Ok(Some(tok)),
-            (None, None) => self.tokenizer_error(
+        match (op.len() > prefix.len(), default) {
+            (true, _) => Ok(Token::CustomBinaryOperator(op).into()),
+            (false, Some(tok)) => Ok(Some(tok)),
+            (false, None) => self.tokenizer_error(
                 chars.location(),
                 format!("Expected a valid binary operator after '{prefix}'"),
             ),
@@ -4970,6 +4980,56 @@ mod tests {
                 Token::make_word("t", None),
             ],
             tokens,
+        );
+    }
+
+    #[test]
+    fn tokenize_pg_operator_trailing_sign() {
+        let tokenize = |sql| -> Vec<Token> {
+            Tokenizer::new(&PostgreSqlDialect {}, sql)
+                .tokenize()
+                .unwrap()
+                .into_iter()
+                .filter(|t| !matches!(t, Token::Whitespace(_)))
+                .collect()
+        };
+        let num = |n: &str| Token::Number(n.to_string(), false);
+        let custom = |op: &str| Token::CustomBinaryOperator(op.to_string());
+
+        compare(
+            vec![Token::Minus, Token::Plus, num("1.5")],
+            tokenize("-+1.5"),
+        );
+        compare(
+            vec![Token::Minus, Token::Plus, Token::Minus, num("1")],
+            tokenize("-+-1"),
+        );
+        compare(
+            vec![num("1"), Token::Gt, Token::Minus, num("2")],
+            tokenize("1>-2"),
+        );
+        compare(
+            vec![num("1"), Token::GtEq, Token::Plus, num("2")],
+            tokenize("1>=+2"),
+        );
+        compare(
+            vec![num("1"), Token::Neq, Token::Minus, num("2")],
+            tokenize("1<>-2"),
+        );
+        compare(
+            vec![num("1"), custom(">*"), Token::Minus, num("2")],
+            tokenize("1>*-2"),
+        );
+        // A character no standard operator uses keeps the sign in the operator.
+        compare(vec![num("1"), custom("~-"), num("2")], tokenize("1~-2"));
+        compare(vec![num("1"), custom(">-@"), num("2")], tokenize("1>-@2"));
+        compare(vec![num("1"), custom("-@-"), num("2")], tokenize("1-@-2"));
+        // An embedded comment start ends the operator.
+        compare(vec![num("1"), Token::Gt, num("2")], tokenize("1>--c\n2"));
+        compare(vec![num("1"), Token::Gt, num("2")], tokenize("1>/*c*/2"));
+        compare(
+            vec![num("1"), custom(">*"), num("2")],
+            tokenize("1>*/*c*/2"),
         );
     }
 
