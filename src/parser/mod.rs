@@ -1776,6 +1776,36 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Keywords whose arm in [Self::parse_expr_prefix_by_reserved_word] can consume a
+    /// following `(` and builds an expression that is neither a function, a value nor an
+    /// identifier, so it is never a valid field after `.`.
+    fn is_special_form_keyword(keyword: Keyword) -> bool {
+        matches!(
+            keyword,
+            Keyword::CASE
+                | Keyword::CONVERT
+                | Keyword::TRY_CONVERT
+                | Keyword::CAST
+                | Keyword::TRY_CAST
+                | Keyword::SAFE_CAST
+                | Keyword::EXISTS
+                | Keyword::EXTRACT
+                | Keyword::CEIL
+                | Keyword::FLOOR
+                | Keyword::POSITION
+                | Keyword::SUBSTR
+                | Keyword::SUBSTRING
+                | Keyword::OVERLAY
+                | Keyword::TRIM
+                | Keyword::INTERVAL
+                | Keyword::NOT
+                | Keyword::MATCH
+                | Keyword::STRUCT
+                | Keyword::PRIOR
+                | Keyword::LAMBDA
+        )
+    }
+
     fn geometric_type_kind(&self, keyword: Keyword) -> Option<GeometricTypeKind> {
         if !self.dialect.supports_geometric_types() {
             return None;
@@ -2260,8 +2290,19 @@ impl<'a> Parser<'a> {
                         let word_field_no_lparen =
                             matches!(self.peek_token_ref().token, Token::Word(_))
                                 && self.peek_nth_token_ref(1).token != Token::LParen;
+                        // `s.trim(...)`: the special form would be rejected below and its
+                        // arguments parsed again as a call, doubling the work per nesting level.
+                        let special_form_call = match &self.peek_token_ref().token {
+                            Token::Word(w) => {
+                                Self::is_special_form_keyword(w.keyword)
+                                    && self.peek_nth_token_ref(1).token == Token::LParen
+                                    && !(self.peek_nth_token_ref(2).token == Token::Plus
+                                        && self.peek_nth_token_ref(3).token == Token::RParen)
+                            }
+                            _ => false,
+                        };
 
-                        let expr = if word_field_no_lparen {
+                        let expr = if word_field_no_lparen || special_form_call {
                             None
                         } else {
                             self.maybe_parse(|parser| {

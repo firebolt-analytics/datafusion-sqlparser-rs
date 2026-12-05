@@ -1,0 +1,1 @@
+SELECT main.trim( ref_1.cast(+main.trim( ref_1.cast(+main.trim( ref_1.cast(+main.trim( ref_1.cast(+main.trim( ref_1.cast(+main.trim( ref_1.cast(+main.trim( ref_1.cast(+main.trim( ref_1.cast(+main.trim( ref_1.cast(+main.trim( ref_1.cast(+main.trim( ref_1.cast(+main.trim( ref_1.cast(+x))))))))))))))))))))))))
