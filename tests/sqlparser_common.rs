@@ -21617,6 +21617,81 @@ fn parse_compound_keyword_chain_no_exponential_blowup() {
         .expect("parser should handle this quickly, not loop exponentially");
 }
 
+/// A field call such as `s.trim(...)` used to be parsed speculatively as the
+/// keyword's special form, which `parse_compound_expr` then rejected and parsed
+/// again as a function call. Nesting `s.trim(s.trim(...))` doubled the work per
+/// level.
+#[test]
+fn parse_qualified_special_form_call_chain_no_exponential_blowup() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    for expr in [
+        "s.trim(x)",
+        "s.trim(x, y)",
+        "s.cast(x)",
+        "s.substring(x, 1, 2)",
+        "s.position(x)",
+        "s.extract(x)",
+        "s.ceil(x)",
+        "s.overlay(x)",
+        "s.not(x)",
+        "s.trim(x).y",
+        "a.b.trim(x)",
+        "s.current_timestamp(3)",
+        "s.f(x)",
+    ] {
+        all_dialects().verified_expr(expr);
+    }
+
+    let names = [
+        "trim",
+        "cast",
+        "try_cast",
+        "safe_cast",
+        "convert",
+        "substring",
+        "substr",
+        "position",
+        "extract",
+        "ceil",
+        "floor",
+        "overlay",
+        "exists",
+        "not",
+        "case",
+        "interval",
+        "struct",
+        "point",
+    ];
+    let depth = 30;
+    let sqls: Vec<String> = names
+        .iter()
+        .map(|name| {
+            format!(
+                "SELECT {}x{}",
+                format!("main.{name}(+").repeat(depth),
+                ")".repeat(depth)
+            )
+        })
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for sql in &sqls {
+            for dialect in all_dialects().dialects {
+                let _ = Parser::new(dialect.as_ref())
+                    .with_recursion_limit(256)
+                    .try_with_sql(sql)
+                    .and_then(|mut p| p.parse_statements());
+            }
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("parser should handle this quickly, not loop exponentially");
+}
+
 /// Regression test for the 2^N parse-time blowup in `parse_prefix` on inputs
 /// like `IF(current_time(current_time(...x`. Each nested `current_time(` used
 /// to be explored twice at every level (once via the speculative reserved-word
