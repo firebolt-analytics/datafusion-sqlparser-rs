@@ -15909,6 +15909,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        drop(guards);
         let selection = if self.parse_keyword(Keyword::WHERE) {
             Some(self.parse_expr()?)
         } else {

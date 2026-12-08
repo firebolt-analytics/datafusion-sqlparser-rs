@@ -12678,6 +12678,9 @@ fn parse_flat_from_and_join_lists_with_chain_depth_hit_recursion_limits() {
             "{}: {first_failing:?}",
             list(2)
         );
+        // The charge ends with the list, so a WHERE after it gets the whole limit.
+        let nested_where = format!(" WHERE {}1{}", "(".repeat(20), ")".repeat(20));
+        parse(&(list(40) + &nested_where), true).expect("a WHERE after a list parses");
     }
 }
 
