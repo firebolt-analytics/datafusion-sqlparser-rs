@@ -33,7 +33,7 @@ use helpers::attached_token::AttachedToken;
 
 use log::debug;
 
-use recursion::RecursionCounter;
+use recursion::{DepthGuard, RecursionCounter};
 use IsLateral::*;
 use IsOptional::*;
 
@@ -469,8 +469,10 @@ impl<'a> Parser<'a> {
 
     /// Also charge each operator of a chain such as `a + b + c` to the
     /// recursion limit. The chain nests the resulting [`Expr`] one level per
-    /// operator, and dropping or serializing it recurses that deep. Defaults
-    /// to false.
+    /// operator, and dropping or serializing it recurses that deep. Likewise
+    /// charge each table and join of a `FROM a, b JOIN c ON ...` list, which a
+    /// consumer typically folds into a join tree one level deep per element.
+    /// Defaults to false.
     pub fn with_infix_chain_depth(mut self, infix_chain_depth: bool) -> Self {
         self.infix_chain_depth = infix_chain_depth;
         self
@@ -5445,10 +5447,11 @@ impl<'a> Parser<'a> {
         let dialect = self.dialect;
         let trailing_commas = dialect.supports_from_trailing_commas();
         let mut tables: Vec<TableWithJoins> = vec![];
+        let mut guards = vec![];
 
         self.parse_comma_separated_with_trailing_commas(
             |parser| {
-                let table = parser.parse_table_and_joins()?;
+                let table = parser.parse_table_and_joins_charged(&mut guards)?;
                 match tables.last_mut() {
                     Some(previous)
                         if dialect.supports_comma_join_constraint()
@@ -5463,7 +5466,9 @@ impl<'a> Parser<'a> {
                             global: false,
                             join_operator: JoinOperator::Join(constraint),
                         });
-                        previous.joins.extend(parser.parse_joins()?);
+                        previous
+                            .joins
+                            .extend(parser.parse_joins_charged(&mut guards)?);
                     }
                     _ => tables.push(table),
                 }
@@ -15893,13 +15898,14 @@ impl<'a> Parser<'a> {
             (vec![], true)
         };
 
-        let from = self.parse_comma_separated(Parser::parse_table_and_joins)?;
+        let mut guards = vec![];
+        let from = self.parse_comma_separated(|p| p.parse_table_and_joins_charged(&mut guards))?;
         let on_cluster = self.parse_optional_on_cluster()?;
 
         let output = self.maybe_parse_output_clause()?;
 
         let using = if self.parse_keyword(Keyword::USING) {
-            Some(self.parse_comma_separated(Parser::parse_table_and_joins)?)
+            Some(self.parse_comma_separated(|p| p.parse_table_and_joins_charged(&mut guards))?)
         } else {
             None
         };
@@ -17953,15 +17959,42 @@ impl<'a> Parser<'a> {
 
     /// Parse a table factor followed by any join clauses, returning `TableWithJoins`.
     pub fn parse_table_and_joins(&mut self) -> Result<TableWithJoins, ParserError> {
+        self.parse_table_and_joins_charged(&mut vec![])
+    }
+
+    /// Like [`Parser::parse_table_and_joins`], but the table and each join stay
+    /// charged to the recursion limit for as long as `guards` lives, so that an
+    /// element of a list adds to the charge of the elements before it.
+    fn parse_table_and_joins_charged(
+        &mut self,
+        guards: &mut Vec<DepthGuard>,
+    ) -> Result<TableWithJoins, ParserError> {
         let relation = self.parse_table_factor()?;
+        self.charge_list_element(guards)?;
         // Note that for keywords to be properly handled here, they need to be
         // added to `RESERVED_FOR_TABLE_ALIAS`, otherwise they may be parsed as
         // a table alias.
-        let joins = self.parse_joins()?;
+        let joins = self.parse_joins_charged(guards)?;
         Ok(TableWithJoins { relation, joins })
     }
 
+    /// Under [`Parser::with_infix_chain_depth`], charge one element of a flat
+    /// FROM or JOIN list to the recursion limit for as long as `guards` lives.
+    fn charge_list_element(&self, guards: &mut Vec<DepthGuard>) -> Result<(), ParserError> {
+        if self.infix_chain_depth {
+            guards.push(self.recursion_counter.try_decrease()?);
+        }
+        Ok(())
+    }
+
     fn parse_joins(&mut self) -> Result<Vec<Join>, ParserError> {
+        self.parse_joins_charged(&mut vec![])
+    }
+
+    fn parse_joins_charged(
+        &mut self,
+        guards: &mut Vec<DepthGuard>,
+    ) -> Result<Vec<Join>, ParserError> {
         let mut joins = vec![];
         loop {
             let global = self.parse_keyword(Keyword::GLOBAL);
@@ -18154,6 +18187,7 @@ impl<'a> Parser<'a> {
                     join_operator: join_operator_type(join_constraint),
                 }
             };
+            self.charge_list_element(guards)?;
             joins.push(join);
         }
         Ok(joins)
