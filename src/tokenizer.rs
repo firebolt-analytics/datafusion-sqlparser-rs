@@ -1821,12 +1821,16 @@ impl<'a> Tokenizer<'a> {
                 }
                 '|' => {
                     chars.next(); // consume the '|'
+                    let comment = self.comment_starts_next(chars);
                     match chars.peek() {
-                        Some('/') => self.consume_for_binop(chars, "|/", Token::PGSquareRoot),
+                        Some('/') if !comment => {
+                            self.consume_for_binop(chars, "|/", Token::PGSquareRoot)
+                        }
                         Some('|') => {
                             chars.next(); // consume the second '|'
+                            let comment = self.comment_starts_next(chars);
                             match chars.peek() {
-                                Some('/') => {
+                                Some('/') if !comment => {
                                     self.consume_for_binop(chars, "||/", Token::PGCubeRoot)
                                 }
                                 _ => self.start_binop(chars, "||", Token::StringConcat),
@@ -2037,8 +2041,11 @@ impl<'a> Tokenizer<'a> {
                 }
                 '#' => {
                     chars.next();
+                    let comment = self.comment_starts_next(chars);
                     match chars.peek() {
-                        Some('-') => self.consume_for_binop(chars, "#-", Token::HashMinus),
+                        Some('-') if !comment => {
+                            self.consume_for_binop(chars, "#-", Token::HashMinus)
+                        }
                         Some('>') => {
                             chars.next();
                             match chars.peek() {
@@ -2060,11 +2067,12 @@ impl<'a> Tokenizer<'a> {
                 }
                 '@' => {
                     chars.next();
+                    let comment = self.comment_starts_next(chars);
                     match chars.peek() {
                         Some('@') if self.dialect.supports_geometric_types() => {
                             self.consume_and_return(chars, Token::AtAt)
                         }
-                        Some('-') if self.dialect.supports_geometric_types() => {
+                        Some('-') if self.dialect.supports_geometric_types() && !comment => {
                             chars.next();
                             match chars.peek() {
                                 Some('@') => self.consume_and_return(chars, Token::AtDashAt),
@@ -2152,6 +2160,19 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// Whether the next characters start a comment, which ends any operator before them.
+    fn comment_starts_next(&self, chars: &State) -> bool {
+        let mut next = chars.peekable.clone();
+        match (next.next(), next.next()) {
+            (Some('/'), Some('*')) => true,
+            (Some('-'), Some('-')) => {
+                !self.dialect.requires_single_line_comment_whitespace()
+                    || next.next().is_some_and(char::is_whitespace)
+            }
+            _ => false,
+        }
+    }
+
     /// Consume the next character, then parse a custom binary operator. The next character should be included in the prefix
     fn consume_for_binop(
         &self,
@@ -2180,19 +2201,29 @@ impl<'a> Tokenizer<'a> {
         prefix: &str,
         default: Option<Token>,
     ) -> Result<Option<Token>, TokenizerError> {
-        let mut custom = None;
-        while let Some(&ch) = chars.peek() {
-            if !self.dialect.is_custom_operator_part(ch) {
-                break;
-            }
-
-            custom.get_or_insert_with(|| prefix.to_string()).push(ch);
+        let mut op = prefix.to_string();
+        let mut lookahead = chars.peekable.clone();
+        while let Some(ch) = lookahead.next_if(|&ch| self.dialect.is_custom_operator_part(ch)) {
+            op.push(ch);
+        }
+        // As in PostgreSQL, an embedded `--` or `/*` starts a comment, and a multi-character
+        // operator cannot end in `+` or `-` unless it contains a character that no SQL standard
+        // operator uses, so `=-` is `=` followed by `-`.
+        // <https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-SYNTAX-OPERATORS>
+        if let Some(pos) = [op.find("--"), op.find("/*")].into_iter().flatten().min() {
+            op.truncate(pos.max(prefix.len()));
+        }
+        if !op.contains(['~', '!', '@', '#', '%', '^', '&', '|', '`', '?']) {
+            let len = op.trim_end_matches(['+', '-']).len();
+            op.truncate(len.max(prefix.len()));
+        }
+        for _ in prefix.len()..op.len() {
             chars.next();
         }
-        match (custom, default) {
-            (Some(custom), _) => Ok(Token::CustomBinaryOperator(custom).into()),
-            (None, Some(tok)) => Ok(Some(tok)),
-            (None, None) => self.tokenizer_error(
+        match (op.len() > prefix.len(), default) {
+            (true, _) => Ok(Token::CustomBinaryOperator(op).into()),
+            (false, Some(tok)) => Ok(Some(tok)),
+            (false, None) => self.tokenizer_error(
                 chars.location(),
                 format!("Expected a valid binary operator after '{prefix}'"),
             ),
@@ -4970,6 +5001,92 @@ mod tests {
                 Token::make_word("t", None),
             ],
             tokens,
+        );
+    }
+
+    #[test]
+    fn tokenize_pg_operator_trailing_sign() {
+        let tokenize = |sql| -> Vec<Token> {
+            Tokenizer::new(&PostgreSqlDialect {}, sql)
+                .tokenize()
+                .unwrap()
+                .into_iter()
+                .filter(|t| !matches!(t, Token::Whitespace(_)))
+                .collect()
+        };
+        let num = |n: &str| Token::Number(n.to_string(), false);
+        let custom = |op: &str| Token::CustomBinaryOperator(op.to_string());
+
+        compare(
+            vec![Token::Minus, Token::Plus, num("1.5")],
+            tokenize("-+1.5"),
+        );
+        compare(
+            vec![Token::Minus, Token::Plus, Token::Minus, num("1")],
+            tokenize("-+-1"),
+        );
+        compare(
+            vec![num("1"), Token::Gt, Token::Minus, num("2")],
+            tokenize("1>-2"),
+        );
+        compare(
+            vec![num("1"), Token::GtEq, Token::Plus, num("2")],
+            tokenize("1>=+2"),
+        );
+        compare(
+            vec![num("1"), Token::Neq, Token::Minus, num("2")],
+            tokenize("1<>-2"),
+        );
+        compare(
+            vec![num("1"), custom(">*"), Token::Minus, num("2")],
+            tokenize("1>*-2"),
+        );
+        // A character no standard operator uses keeps the sign in the operator.
+        compare(vec![num("1"), custom("~-"), num("2")], tokenize("1~-2"));
+        compare(vec![num("1"), custom(">-@"), num("2")], tokenize("1>-@2"));
+        compare(vec![num("1"), custom("-@-"), num("2")], tokenize("1-@-2"));
+        // An embedded comment start ends the operator.
+        compare(vec![num("1"), Token::Gt, num("2")], tokenize("1>--c\n2"));
+        compare(vec![num("1"), Token::Gt, num("2")], tokenize("1>/*c*/2"));
+        compare(
+            vec![num("1"), custom(">*"), num("2")],
+            tokenize("1>*/*c*/2"),
+        );
+        // Also when the comment starts on the last character of a fixed operator.
+        let word = |w: &str| Token::make_word(w, None);
+        compare(
+            vec![word("a"), Token::Pipe, word("b")],
+            tokenize("a|/*c*/b"),
+        );
+        compare(
+            vec![word("a"), Token::StringConcat, word("b")],
+            tokenize("a||/*c*/b"),
+        );
+        compare(
+            vec![word("a"), Token::Sharp, word("b")],
+            tokenize("a#--c\nb"),
+        );
+        compare(
+            vec![word("a"), Token::AtSign, word("b")],
+            tokenize("a@--c\nb"),
+        );
+        compare(vec![Token::PGSquareRoot, num("4")], tokenize("|/4"));
+        compare(
+            vec![word("a"), Token::HashMinus, word("b")],
+            tokenize("a#-b"),
+        );
+    }
+
+    #[test]
+    fn tokenize_comment_after_fixed_operator() {
+        all_dialects().tokenizes_to(
+            "a||/*c*/b",
+            vec![
+                Token::make_word("a", None),
+                Token::StringConcat,
+                Token::Whitespace(Whitespace::MultiLineComment("c".to_string())),
+                Token::make_word("b", None),
+            ],
         );
     }
 
