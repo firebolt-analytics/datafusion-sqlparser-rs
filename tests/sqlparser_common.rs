@@ -12645,6 +12645,46 @@ fn parse_infix_chain_with_chain_depth_hits_recursion_limits() {
 }
 
 #[test]
+fn parse_flat_from_and_join_lists_with_chain_depth_hit_recursion_limits() {
+    let dialect = GenericDialect {};
+    let parse = |sql: &str, infix_chain_depth| {
+        Parser::new(&dialect)
+            .with_recursion_limit(50)
+            .with_infix_chain_depth(infix_chain_depth)
+            .try_with_sql(sql)
+            .expect("tokenize to work")
+            .parse_statements()
+    };
+    // Each list has `n` tables and joins in all.
+    let comma_list = |n: usize| format!("SELECT 1 FROM t{}", ", t".repeat(n - 1));
+    let join_list = |n: usize| format!("SELECT 1 FROM t{}", " JOIN t ON true".repeat(n - 1));
+    let mixed_list = |n: usize| {
+        let tail = ", t JOIN t ON true".repeat((n - 1) / 2) + &", t".repeat((n - 1) % 2);
+        format!("SELECT 1 FROM t{tail}")
+    };
+    let delete_list = |n: usize| format!("DELETE FROM t USING t{}", ", t".repeat(n - 1));
+    let lists: [&dyn Fn(usize) -> String; 4] = [&comma_list, &join_list, &mixed_list, &delete_list];
+    for list in lists {
+        parse(&list(40), true).expect("a list under the limit parses");
+        assert_eq!(
+            parse(&list(60), true),
+            Err(ParserError::RecursionLimitExceeded)
+        );
+        parse(&list(60), false).expect("a list parses without the option");
+        // The statement and the element being parsed take a few levels too.
+        let first_failing = (1..=50).find(|&n| parse(&list(n), true).is_err());
+        assert!(
+            matches!(first_failing, Some(45..=50)),
+            "{}: {first_failing:?}",
+            list(2)
+        );
+        // The charge ends with the list, so a WHERE after it gets the whole limit.
+        let nested_where = format!(" WHERE {}1{}", "(".repeat(20), ")".repeat(20));
+        parse(&(list(40) + &nested_where), true).expect("a WHERE after a list parses");
+    }
+}
+
+#[test]
 fn parse_deeply_nested_joins_hits_recursion_limits() {
     let dialect = PostgreSqlDialect {};
     let sql = format!(
