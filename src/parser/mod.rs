@@ -374,6 +374,10 @@ pub struct Parser<'a> {
     /// Cached failures of the speculative `(<params>) -> <body>` arm. See
     /// [`Parser::try_parse_lambda`] for the 2^N pattern this guards.
     failed_lambda_positions: BTreeSet<(usize, ParserState)>,
+    /// Outcomes of the speculative statement arm of [`Parser::parse_explain`],
+    /// with the index a parsed statement ended at. See there for the 2^N
+    /// pattern this guards.
+    explain_statement_positions: BTreeMap<(usize, ParserState), Option<(Statement, usize)>>,
     /// See [`Parser::with_infix_chain_depth`].
     infix_chain_depth: bool,
 }
@@ -432,6 +436,7 @@ impl<'a> Parser<'a> {
             failed_position_syntax_positions: BTreeSet::new(),
             failed_in_subquery_positions: BTreeMap::new(),
             failed_lambda_positions: BTreeSet::new(),
+            explain_statement_positions: BTreeMap::new(),
             infix_chain_depth: false,
         }
     }
@@ -515,6 +520,7 @@ impl<'a> Parser<'a> {
         self.failed_position_syntax_positions.clear();
         self.failed_in_subquery_positions.clear();
         self.failed_lambda_positions.clear();
+        self.explain_statement_positions.clear();
         self
     }
 
@@ -16023,7 +16029,7 @@ impl<'a> Parser<'a> {
         let statement = if describe_table {
             None
         } else {
-            self.maybe_parse(|parser| parser.parse_statement())?
+            self.parse_explained_statement()?
         };
         match statement {
             Some(Statement::Explain { .. }) | Some(Statement::ExplainTable { .. }) => Err(
@@ -16062,6 +16068,27 @@ impl<'a> Parser<'a> {
                 })
             }
         }
+    }
+
+    /// Speculatively parse the statement after `EXPLAIN` or `DESCRIBE`, remembering the outcome.
+    ///
+    /// In `DESC DESC x`, the outer `DESC` parses `DESC x` as a statement, rejects the nested
+    /// explain, and falls back to describing a table named `desc`; parsing then resumes at `x`,
+    /// which the inner `DESC` has already parsed. When `x` nests the same pattern, as an MSSQL
+    /// `IF ... BEGIN DESC DESC DESC ...` block does, each level doubles the work.
+    fn parse_explained_statement(&mut self) -> Result<Option<Statement>, ParserError> {
+        let memo_key = (self.index, self.state);
+        if let Some(outcome) = self.explain_statement_positions.get(&memo_key) {
+            return Ok(outcome.as_ref().map(|(statement, end)| {
+                let statement = statement.clone();
+                self.index = *end;
+                statement
+            }));
+        }
+        let statement = self.maybe_parse(|parser| parser.parse_statement())?;
+        let outcome = statement.as_ref().map(|s| (s.clone(), self.index));
+        self.explain_statement_positions.insert(memo_key, outcome);
+        Ok(statement)
     }
 
     fn parse_hive_describe_format(&mut self) -> Option<HiveDescribeFormat> {
